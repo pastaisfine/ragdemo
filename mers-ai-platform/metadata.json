@@ -1,0 +1,6 @@
+{
+  "name": "MERS-AI Platform",
+  "description": "High-stakes emergency response and simulation dashboard featuring real-time command, scenario builders, and analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
