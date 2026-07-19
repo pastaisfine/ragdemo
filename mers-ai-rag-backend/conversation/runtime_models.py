@@ -41,6 +41,8 @@ class Listen(BaseModel):
 
     type: Literal["listen"] = "listen"
     listening_epoch: int = Field(ge=1)
+    expected_input: str = "unknown"
+    agent_context: str = ""
 
 
 class End(BaseModel):

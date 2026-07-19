@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import asyncio
 import re
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Mapping
 from uuid import UUID
 
@@ -15,6 +16,15 @@ from conversation.intake_extraction import (
 )
 from conversation.models import IntakeField, IntakeState, IntakeStatus, Language
 from conversation.retrieval import RetrievalResult, RetrievalService
+from location.agent import (
+    CorrectionStatus,
+    LocationAgent,
+    LocationCandidate,
+    LocationMatchStatus,
+    LocationResolutionError,
+    LocationResult,
+)
+from observability import log_event
 from conversation.runtime_models import (
     ConversationSnapshot,
     End,
@@ -51,6 +61,7 @@ class _Event:
     kind: str
     data: dict[str, Any]
     response: asyncio.Future[Any] | None = None
+    enqueued_at: float = field(default_factory=time.monotonic)
 
 
 class ConversationOrchestrator:
@@ -78,6 +89,7 @@ class ConversationOrchestrator:
         wording_service: WordingService | None = None,
         language: Language = Language.ENGLISH,
         retrieval_timeout_seconds: float = 10.0,
+        location_agent: LocationAgent | None = None,
         on_terminal: TerminalCallback | None = None,
     ) -> None:
         if retrieval_timeout_seconds <= 0:
@@ -88,6 +100,7 @@ class ConversationOrchestrator:
         self._intake_extraction = (
             intake_extraction_service or DeterministicIntakeExtractionService()
         )
+        self._location_agent = location_agent
         self._wording = wording_service or DeterministicWordingService()
         self._language = language
         self._retrieval_timeout = retrieval_timeout_seconds
@@ -97,6 +110,7 @@ class ConversationOrchestrator:
         self._outbound: asyncio.Queue[OutboundCommand] = asyncio.Queue()
         self._worker: asyncio.Task[None] | None = None
         self._retrieval_task: asyncio.Task[None] | None = None
+        self._location_task: asyncio.Task[None] | None = None
         self._worker_closing = False
 
         self._state = RuntimeState.NEW
@@ -110,23 +124,40 @@ class ConversationOrchestrator:
         self._policy_cursor: PolicyCursor | None = None
         self._policy_waiting_template: str | None = None
         self._resume_intake_template: str | None = None
+        self._intake_policy_preemption_used = False
         self._wait_emitted = False
 
         self._speak_counter = 0
         self._pending_speak: Speak | None = None
+        self._last_agent_text = ""
         self._after_drain: str | None = None
         self._listening_epoch = 0
         self._accepting_input = False
         self._expected_input: str | None = None
         self._terminal_reason: str | None = None
         self._terminal_notified = False
+        self._location_attempts = 0
+        self._pending_location_result: LocationResult | None = None
+        self._location_dialog_active = False
+        self._location_confirmed = False
 
     async def start(self) -> ConversationSnapshot:
         self._ensure_worker()
         return await self._request("start")
 
-    async def submit_finalized_stt(self, turn_id: str, text: str) -> bool:
-        return await self._request("final_stt", turn_id=turn_id, text=text)
+    async def submit_finalized_stt(
+        self,
+        turn_id: str,
+        text: str,
+        *,
+        partial_transcripts: tuple[str, ...] = (),
+    ) -> bool:
+        return await self._request(
+            "final_stt",
+            turn_id=turn_id,
+            text=text,
+            partial_transcripts=partial_transcripts,
+        )
 
     async def submit_final_stt(self, turn_id: str, text: str) -> bool:
         return await self.submit_finalized_stt(turn_id, text)
@@ -142,6 +173,15 @@ class ConversationOrchestrator:
 
     async def dispatcher_kill(self) -> ConversationSnapshot:
         return await self._request("terminate", killed=True, reason="dispatcher_killed")
+
+    async def dispatcher_confirm_location(
+        self, candidate: LocationCandidate, normalized_text: str
+    ) -> None:
+        await self._request(
+            "dispatcher_location",
+            candidate=candidate,
+            normalized_text=normalized_text,
+        )
 
     async def next_outbound_command(self) -> OutboundCommand:
         return await self._outbound.get()
@@ -182,6 +222,8 @@ class ConversationOrchestrator:
     async def _run(self) -> None:
         while True:
             event = await self._events.get()
+            queue_ms = round((time.monotonic() - event.enqueued_at) * 1000, 2)
+            started = time.monotonic()
             try:
                 result = await self._handle(event)
             except Exception as exc:
@@ -190,6 +232,15 @@ class ConversationOrchestrator:
             else:
                 if event.response is not None and not event.response.done():
                     event.response.set_result(result)
+            log_event(
+                "conversation_event_processed",
+                incident_id=str(self.incident_id),
+                event_kind=event.kind,
+                queue_ms=queue_ms,
+                handler_ms=round((time.monotonic() - started) * 1000, 2),
+                event_queue_size=self._events.qsize(),
+                outbound_queue_size=self._outbound.qsize(),
+            )
             if event.kind == "shutdown":
                 return
 
@@ -197,11 +248,31 @@ class ConversationOrchestrator:
         if event.kind == "start":
             return await self._handle_start()
         if event.kind == "final_stt":
-            return await self._handle_final(event.data["turn_id"], event.data["text"])
+            return await self._handle_final(
+                event.data["turn_id"],
+                event.data["text"],
+                event.data.get("partial_transcripts", ()),
+            )
         if event.kind == "playback_drained":
             return await self._handle_drain(event.data["playback_id"])
         if event.kind == "retrieval_result":
             await self._handle_retrieval_result(**event.data)
+            return None
+        if event.kind == "location_result":
+            await self._handle_location_result(**event.data)
+            return None
+        if event.kind == "dispatcher_location":
+            if self._location_task is not None:
+                self._location_task.cancel()
+                await asyncio.gather(self._location_task, return_exceptions=True)
+                self._location_task = None
+            self._location_attempts += 1
+            self._pending_location_result = None
+            await self._confirm_location(
+                event.data["candidate"],
+                event.data["normalized_text"],
+                source="dispatcher",
+            )
             return None
         if event.kind == "terminate":
             await self._terminate(**event.data)
@@ -209,10 +280,17 @@ class ConversationOrchestrator:
         if event.kind == "snapshot":
             return self._snapshot()
         if event.kind == "shutdown":
-            if self._retrieval_task is not None:
-                self._retrieval_task.cancel()
-                await asyncio.gather(self._retrieval_task, return_exceptions=True)
-                self._retrieval_task = None
+            pending_tasks = tuple(
+                task
+                for task in (self._retrieval_task, self._location_task)
+                if task is not None
+            )
+            for task in pending_tasks:
+                task.cancel()
+            if pending_tasks:
+                await asyncio.gather(*pending_tasks, return_exceptions=True)
+            self._retrieval_task = None
+            self._location_task = None
             return None
         raise AssertionError(f"unknown conversation event: {event.kind}")
 
@@ -230,7 +308,9 @@ class ConversationOrchestrator:
         await self._emit_template("system.training_greeting", after="greeting")
         return self._snapshot()
 
-    async def _handle_final(self, turn_id: str, text: str) -> bool:
+    async def _handle_final(
+        self, turn_id: str, text: str, partial_transcripts: tuple[str, ...] = ()
+    ) -> bool:
         if not turn_id.strip():
             raise ValueError("turn_id must not be empty")
         existing = self._caller_finals.get(turn_id)
@@ -266,7 +346,13 @@ class ConversationOrchestrator:
             await self._emit_template("intake.caller_name", after="intake")
             return True
         if expected == "intake":
-            await self._apply_intake(text)
+            await self._apply_intake(text, partial_transcripts)
+            return True
+        if expected == "location_confirmation":
+            await self._apply_location_confirmation(text)
+            return True
+        if expected == "location_repeat":
+            await self._apply_location_repeat(text, partial_transcripts)
             return True
         if expected == "clarification":
             await self._repository.append_event(
@@ -285,7 +371,9 @@ class ConversationOrchestrator:
             return True
         raise InvalidConversationState("caller input did not match an expected turn")
 
-    async def _apply_intake(self, raw_value: str) -> None:
+    async def _apply_intake(
+        self, raw_value: str, partial_transcripts: tuple[str, ...] = ()
+    ) -> None:
         field = self._intake.current_field
         assert field is not None
         if field is IntakeField.EXACT_LOCATION:
@@ -321,6 +409,10 @@ class ConversationOrchestrator:
                 **{field_names[field]: extraction.value},
             )
             self._incident_version = incident.version
+            if field is IntakeField.EXACT_LOCATION:
+                await self._start_location_resolution(
+                    extraction.value, partial_transcripts
+                )
 
         if self._intake.status is IntakeStatus.BLOCKED:
             await self._emit_failure("intake.blocked", "required_intake_missing")
@@ -332,6 +424,263 @@ class ConversationOrchestrator:
         if await self._preempt_intake(transition.prompt_template_id):
             return
         await self._emit_template(transition.prompt_template_id, after="intake")
+
+    async def _start_location_resolution(
+        self, raw_location: str, partial_transcripts: tuple[str, ...]
+    ) -> None:
+        self._location_attempts += 1
+        self._location_confirmed = False
+        attempt = self._location_attempts
+        self._pending_location_result = None
+        if self._location_agent is None:
+            incident = await self._repository.patch_location(
+                self.incident_id,
+                expected_version=self._incident_version,
+                location_status="provider_unavailable",
+                location_source=None,
+            )
+            self._incident_version = incident.version
+            await self._repository.append_event(
+                self.incident_id,
+                event_type="location.provider_unavailable",
+                data={"attempt": attempt, "provider": "mapbox"},
+            )
+            return
+
+        incident = await self._repository.patch_location(
+            self.incident_id,
+            expected_version=self._incident_version,
+            location_status="normalizing",
+            location_source="caller_voice",
+        )
+        self._incident_version = incident.version
+        self._location_task = asyncio.create_task(
+            self._run_location_resolution(
+                raw_location, partial_transcripts, attempt
+            ),
+            name=f"location:{self.incident_id}:{attempt}",
+        )
+
+    async def _run_location_resolution(
+        self,
+        raw_location: str,
+        partial_transcripts: tuple[str, ...],
+        attempt: int,
+    ) -> None:
+        started = time.monotonic()
+        result: LocationResult | None = None
+        error_type: str | None = None
+        try:
+            assert self._location_agent is not None
+            result = await self._location_agent.resolve(
+                raw_location, partial_transcripts
+            )
+        except asyncio.CancelledError:
+            return
+        except LocationResolutionError as exc:
+            error_type = type(exc).__name__
+        except Exception as exc:
+            error_type = type(exc).__name__
+        if not self._worker_closing:
+            await self._events.put(
+                _Event(
+                    "location_result",
+                    {
+                        "attempt": attempt,
+                        "result": result,
+                        "error_type": error_type,
+                        "duration_ms": round((time.monotonic() - started) * 1000),
+                    },
+                )
+            )
+
+    async def _handle_location_result(
+        self,
+        *,
+        attempt: int,
+        result: LocationResult | None,
+        error_type: str | None,
+        duration_ms: int,
+    ) -> None:
+        if self._state is not RuntimeState.ACTIVE or attempt != self._location_attempts:
+            return
+        self._location_task = None
+        log_event(
+            "location_resolution_completed",
+            incident_id=str(self.incident_id),
+            attempt=attempt,
+            duration_ms=duration_ms,
+            outcome=(result.status.value if result is not None else "provider_unavailable"),
+            error_type=error_type,
+        )
+        if result is None:
+            incident = await self._repository.patch_location(
+                self.incident_id,
+                expected_version=self._incident_version,
+                location_status="provider_unavailable",
+            )
+            self._incident_version = incident.version
+            await self._repository.append_event(
+                self.incident_id,
+                event_type="location.provider_unavailable",
+                data={
+                    "attempt": attempt,
+                    "error_type": error_type,
+                    "duration_ms": duration_ms,
+                },
+            )
+            return
+
+        status = result.status.value
+        incident = await self._repository.patch_location(
+            self.incident_id,
+            expected_version=self._incident_version,
+            normalized_location=result.normalized_text,
+            location_status=status,
+            location_source="caller_voice",
+        )
+        self._incident_version = incident.version
+        if result.correction_status is CorrectionStatus.SKIPPED:
+            await self._repository.append_event(
+                self.incident_id,
+                event_type="location.normalization_skipped",
+                data={"attempt": attempt},
+            )
+
+        if result.status is LocationMatchStatus.CONFIRMED:
+            assert result.candidate is not None
+            await self._confirm_location(
+                result.candidate,
+                result.normalized_text,
+                source="mapbox_auto",
+                duration_ms=duration_ms,
+            )
+            return
+
+        if attempt >= 2:
+            incident = await self._repository.patch_location(
+                self.incident_id,
+                expected_version=self._incident_version,
+                location_status="unresolved",
+            )
+            self._incident_version = incident.version
+            await self._repository.append_event(
+                self.incident_id,
+                event_type="location.unresolved",
+                data={"attempt": attempt, "duration_ms": duration_ms},
+            )
+            return
+
+        self._pending_location_result = result
+        await self._repository.append_event(
+            self.incident_id,
+            event_type="location.candidate_pending",
+            data={
+                "attempt": attempt,
+                "status": result.status.value,
+                "duration_ms": duration_ms,
+            },
+        )
+        await self._maybe_emit_location_dialog()
+
+    async def _confirm_location(
+        self,
+        candidate: LocationCandidate,
+        normalized_text: str,
+        *,
+        source: str,
+        duration_ms: int | None = None,
+    ) -> None:
+        incident = await self._repository.patch_location(
+            self.incident_id,
+            expected_version=self._incident_version,
+            latitude=candidate.latitude,
+            longitude=candidate.longitude,
+            geocoded_address=candidate.full_address,
+            normalized_location=normalized_text,
+            location_status=(
+                "manually_confirmed" if source == "dispatcher" else "confirmed"
+            ),
+            location_source=source,
+        )
+        self._incident_version = incident.version
+        self._pending_location_result = None
+        self._location_confirmed = True
+        await self._repository.append_event(
+            self.incident_id,
+            event_type="location.confirmed",
+            data={
+                "latitude": candidate.latitude,
+                "longitude": candidate.longitude,
+                "full_address": candidate.full_address,
+                "feature_type": candidate.feature_type,
+                "source": source,
+                "duration_ms": duration_ms,
+            },
+        )
+
+    async def _maybe_emit_location_dialog(self) -> bool:
+        result = self._pending_location_result
+        if (
+            result is None
+            or self._intake.status is not IntakeStatus.COMPLETE
+            or self._pending_speak is not None
+            or self._accepting_input
+            or self._location_dialog_active
+        ):
+            return False
+        self._location_dialog_active = True
+        if (
+            result.status is LocationMatchStatus.NEEDS_CONFIRMATION
+            and result.candidate is not None
+        ):
+            await self._emit_template(
+                "location.confirm_candidate",
+                after="location_confirmation",
+                values={"address": result.candidate.full_address},
+            )
+        else:
+            await self._emit_template("location.repeat", after="location_repeat")
+        return True
+
+    async def _apply_location_confirmation(self, text: str) -> None:
+        result = self._pending_location_result
+        if result is None or result.candidate is None:
+            self._location_dialog_active = False
+            await self._continue_after_intake()
+            return
+        if self._is_affirmative(text):
+            await self._confirm_location(
+                result.candidate,
+                result.normalized_text,
+                source="caller_confirmed",
+            )
+            self._location_dialog_active = False
+            await self._continue_after_intake()
+            return
+        await self._emit_template("location.repeat", after="location_repeat")
+
+    async def _apply_location_repeat(
+        self, text: str, partial_transcripts: tuple[str, ...]
+    ) -> None:
+        self._location_dialog_active = False
+        self._pending_location_result = None
+        if self._location_confirmed:
+            await self._continue_after_intake()
+            return
+        incident = await self._repository.patch_caller_reported(
+            self.incident_id,
+            expected_version=self._incident_version,
+            caller_reported_location=text,
+        )
+        self._incident_version = incident.version
+        await self._repository.append_event(
+            self.incident_id,
+            event_type="location.replacement_recorded",
+            data={"attempt": self._location_attempts + 1},
+        )
+        await self._start_location_resolution(text, partial_transcripts)
+        await self._continue_after_intake()
 
     async def _handle_drain(self, playback_id: str) -> bool:
         self._require_active()
@@ -372,6 +721,10 @@ class ConversationOrchestrator:
                 await self._continue_after_intake()
         elif after == "clarification":
             await self._emit_listen("clarification")
+        elif after == "location_confirmation":
+            await self._emit_listen("location_confirmation")
+        elif after == "location_repeat":
+            await self._emit_listen("location_repeat")
         elif after == "policy":
             await self._after_policy_speech(spoken_template)
         elif after == "failure":
@@ -389,7 +742,16 @@ class ConversationOrchestrator:
         self._listening_epoch += 1
         self._accepting_input = True
         self._expected_input = expected
-        await self._outbound.put(Listen(listening_epoch=self._listening_epoch))
+        expected_input = expected
+        if expected == "intake" and self._intake.current_field is not None:
+            expected_input = self._intake.current_field.value
+        await self._outbound.put(
+            Listen(
+                listening_epoch=self._listening_epoch,
+                expected_input=expected_input,
+                agent_context=self._last_agent_text,
+            )
+        )
 
     async def _emit_template(
         self,
@@ -424,6 +786,7 @@ class ConversationOrchestrator:
         self._accepting_input = False
         self._expected_input = None
         self._pending_speak = command
+        self._last_agent_text = command.text
         self._after_drain = after
         await self._outbound.put(command)
         return command
@@ -534,6 +897,7 @@ class ConversationOrchestrator:
         if self._locked_sop_id in {self._FIRE_SOP, self._ROAD_SOP}:
             if self._pending_speak is None:
                 if self._intake.status is IntakeStatus.COLLECTING:
+                    self._intake_policy_preemption_used = True
                     self._resume_intake_template = self._current_intake_template()
                 await self._emit_next_policy()
             return
@@ -541,6 +905,8 @@ class ConversationOrchestrator:
             await self._continue_after_intake()
 
     async def _continue_after_intake(self) -> None:
+        if await self._maybe_emit_location_dialog():
+            return
         if self._retrieval_state is RetrievalState.PENDING:
             if not self._wait_emitted:
                 self._wait_emitted = True
@@ -564,8 +930,12 @@ class ConversationOrchestrator:
             await self._emit_next_policy()
 
     async def _preempt_intake(self, resume_template: str) -> bool:
-        if self._locked_sop_id not in {self._FIRE_SOP, self._ROAD_SOP}:
+        if (
+            self._locked_sop_id not in {self._FIRE_SOP, self._ROAD_SOP}
+            or self._intake_policy_preemption_used
+        ):
             return False
+        self._intake_policy_preemption_used = True
         self._resume_intake_template = resume_template
         await self._emit_next_policy()
         return True
@@ -593,6 +963,8 @@ class ConversationOrchestrator:
                 template = self._resume_intake_template
                 self._resume_intake_template = None
                 await self._emit_template(template, after="intake")
+            elif await self._maybe_emit_location_dialog():
+                return
             else:
                 await self._emit_next_policy()
             return
@@ -605,6 +977,8 @@ class ConversationOrchestrator:
             }:
                 self._policy_waiting_template = template_id
                 await self._emit_listen("policy")
+            elif await self._maybe_emit_location_dialog():
+                return
             else:
                 await self._emit_next_policy()
             return
@@ -615,6 +989,8 @@ class ConversationOrchestrator:
         if template_id in self._CRITICAL_QUESTION_TEMPLATES:
             self._policy_waiting_template = template_id
             await self._emit_listen("policy")
+        elif await self._maybe_emit_location_dialog():
+            return
         else:
             await self._emit_next_policy()
 

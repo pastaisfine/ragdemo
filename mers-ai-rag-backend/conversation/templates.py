@@ -120,6 +120,16 @@ _TEMPLATE_LIST = (
         "Please repeat the exact location?",
     ),
     _en(
+        "location.confirm_candidate",
+        SpeechAct.QUESTION,
+        "Is {address} the correct emergency location?",
+    ),
+    _en(
+        "location.repeat",
+        SpeechAct.QUESTION,
+        "Please state the emergency location again, including a nearby landmark or area?",
+    ),
+    _en(
         "intake.callback_number",
         SpeechAct.QUESTION,
         "What callback number can be used?",

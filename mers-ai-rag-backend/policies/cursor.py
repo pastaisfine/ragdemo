@@ -61,8 +61,12 @@ def next_policy_template(
                 terminal=False,
                 cursor=next_cursor,
             )
-        # position >= 1: walk the selected branch's full step sequence.
-        branch_index = cursor.position - 1
+        # position >= 1: continue the branch selected by the first turn.
+        branch = next(
+            item for item in policy.branches if item.branch_id == cursor.selected_branch
+        )
+        branch_steps = branch.steps
+        branch_index = cursor.position
         if branch_index < len(branch_steps):
             step = branch_steps[branch_index]
             next_cursor = cursor.model_copy(update={"position": cursor.position + 1})

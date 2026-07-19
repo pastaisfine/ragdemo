@@ -48,6 +48,12 @@ class Incident:
     created_at: datetime
     updated_at: datetime
     expires_at: datetime
+    latitude: float | None = None
+    longitude: float | None = None
+    geocoded_address: str | None = None
+    normalized_location: str | None = None
+    location_status: str = "unavailable"
+    location_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +130,12 @@ class IncidentArchiveInput:
     incident_updated_at: datetime
     expires_at: datetime
     dispatcher_subject: str
+    latitude: float | None = None
+    longitude: float | None = None
+    geocoded_address: str | None = None
+    normalized_location: str | None = None
+    location_status: str = "unavailable"
+    location_source: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

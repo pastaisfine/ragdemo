@@ -4,6 +4,7 @@ import { Clock, MapPin } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { IntelligencePanel } from "@/components/dashboard/IntelligencePanel";
+import { MapView } from "@/components/dashboard/MapView";
 import { Badge } from "@/components/ui/badge";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { useDispatchStream } from "@/hooks/useDispatchStream";
@@ -103,41 +104,7 @@ export function Dashboard() {
         </div>
       </aside>
 
-      <section className="relative min-h-[440px] overflow-hidden bg-[#deded8] xl:h-full">
-        <div
-          className="absolute inset-0 opacity-40"
-          style={{
-            backgroundImage:
-              "linear-gradient(#777 1px, transparent 1px), linear-gradient(90deg, #777 1px, transparent 1px)",
-            backgroundSize: "42px 42px",
-          }}
-        />
-        <div className="absolute inset-0 bg-[radial-gradient(circle_at_center,transparent_0,rgba(222,222,216,0.8)_70%)]" />
-
-        <div className="absolute left-4 top-4 border border-black bg-white px-4 py-2.5 shadow-sm">
-          <span role="status" aria-live="polite" className="flex items-center gap-2 font-mono text-xs font-medium uppercase">
-            <span className={cn("size-2", streamStatus === "live" ? "bg-emerald-500" : "animate-pulse bg-amber-400")} />
-            Incident feed {streamStatus}
-          </span>
-        </div>
-
-        <div className="absolute inset-0 grid place-items-center p-6 text-center">
-          <div className="max-w-md border border-black bg-white p-7 shadow-sm sm:p-9">
-            <MapPin className="mx-auto size-10" strokeWidth={1.25} />
-            <p className="mt-5 font-mono text-[10px] font-bold uppercase tracking-[0.22em] text-gray-500">
-              Geospatial status
-            </p>
-            <h2 className="mt-2 text-3xl font-black uppercase tracking-[-0.04em]">
-              Coordinates unavailable
-            </h2>
-            <p className="mt-4 text-sm leading-relaxed text-gray-600">
-              {reportedLocation
-                ? `Caller-reported location: ${reportedLocation}. No verified coordinates are available for map placement.`
-                : "No caller-reported location or verified coordinates are available for this incident."}
-            </p>
-          </div>
-        </div>
-      </section>
+      <MapView incident={selectedDetail?.incident ?? null} />
 
       <IntelligencePanel
         detail={selectedDetail}

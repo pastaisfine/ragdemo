@@ -12,6 +12,7 @@ from auth.dependencies import get_dispatcher_verifier
 from auth.verifier import VerifiedJWT
 from conversation import ConversationRegistry, RetrievalResult
 from main import app
+from location.agent import LocationCandidate
 from persistence import (
     ArchivePersistenceUnavailableError,
     ArchiveWriteResult,
@@ -72,6 +73,16 @@ class FakeGateway:
         await websocket.close()
 
 
+class StubLocationSearch:
+    def __init__(self, candidate: LocationCandidate) -> None:
+        self.candidate = candidate
+        self.queries = []
+
+    async def search_candidates(self, query: str):
+        self.queries.append(query)
+        return (self.candidate,)
+
+
 class UnavailableRepository(InMemoryIncidentRepository):
     async def create_incident(self, **kwargs):
         raise PersistenceUnavailableError("test persistence unavailable")
@@ -113,10 +124,21 @@ class UnavailableArchiveRepository(FakeArchiveRepository):
 
 
 @contextmanager
-def api_client(*, max_active: int = 5, repository=None, archive_repository=None):
+def api_client(
+    *,
+    max_active: int = 5,
+    repository=None,
+    archive_repository=None,
+    location_agent=None,
+):
     repository = repository or InMemoryIncidentRepository()
     archive_repository = archive_repository or FakeArchiveRepository()
-    registry = ConversationRegistry(repository, NoopRetrieval(), max_active=max_active)
+    registry = ConversationRegistry(
+        repository,
+        NoopRetrieval(),
+        max_active=max_active,
+        location_agent=location_agent,
+    )
     config = VoiceRuntimeConfig(max_active_calls=max_active)
     app.dependency_overrides[get_repository] = lambda: repository
     app.dependency_overrides[get_registry] = lambda: registry
@@ -343,6 +365,48 @@ def test_stop_agent_does_not_claim_an_already_closed_incident_was_stopped():
         assert response.status_code == 200
         assert response.json()["status"] == "closed"
         assert response.json()["stopped"] is False
+
+
+def test_dispatcher_can_search_and_audit_location_selection():
+    candidate = LocationCandidate(
+        mapbox_id="atria-id",
+        name="Atria Shopping Gallery",
+        full_address="Atria Shopping Gallery, Damansara Jaya, Selangor, Malaysia",
+        feature_type="poi",
+        latitude=3.1279,
+        longitude=101.6168,
+        score=1.0,
+    )
+    location_agent = StubLocationSearch(candidate)
+    with api_client(location_agent=location_agent) as (client, repository):
+        created = create_session(client)
+        incident_id = created["incident_id"]
+        headers = bearer("dispatcher-token")
+
+        search = client.get(
+            f"/dispatch/incidents/{incident_id}/locations/search",
+            params={"q": "Atria Mall Damansara"},
+            headers=headers,
+        )
+        assert search.status_code == 200
+        assert search.json()["candidates"][0]["mapbox_id"] == "atria-id"
+
+        selected = client.post(
+            f"/dispatch/incidents/{incident_id}/locations/select",
+            headers={**headers, "Content-Type": "application/json"},
+            json={
+                "query": "Atria Mall Damansara",
+                "mapbox_id": "atria-id",
+                "idempotency_key": "manual-1",
+            },
+        )
+        assert selected.status_code == 200
+        incident = repository._incidents[UUID(incident_id)]
+        assert incident.location_status == "manually_confirmed"
+        assert incident.location_source == "dispatcher"
+        assert incident.geocoded_address == candidate.full_address
+        action = repository._actions[(UUID(incident_id), "dispatcher:location:manual-1")]
+        assert action.status.value == "completed"
 
 
 def test_sse_formatter_has_durable_id_event_and_json_data():

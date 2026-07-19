@@ -60,6 +60,12 @@ class PsycopgIncidentArchiveRepository:
             record.caller_reported_name,
             record.caller_reported_location,
             record.caller_reported_callback,
+            record.latitude,
+            record.longitude,
+            record.geocoded_address,
+            record.normalized_location,
+            record.location_status,
+            record.location_source,
             record.sop_id,
             record.language,
             record.status.value,
@@ -83,11 +89,14 @@ class PsycopgIncidentArchiveRepository:
                         INSERT INTO public.incident_archives (
                             incident_id, caller_reported_name,
                             caller_reported_location, caller_reported_callback,
+                            latitude, longitude, geocoded_address,
+                            normalized_location, location_status, location_source,
                             sop_id, language, status, closure_reason,
                             incident_created_at, incident_updated_at, expires_at,
                             dispatcher_subject
                         ) VALUES (
-                            %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s,
+                            %s, %s, %s, %s, %s, %s, %s, %s, %s
                         )
                         ON CONFLICT (incident_id) DO NOTHING
                         RETURNING *
@@ -97,6 +106,12 @@ class PsycopgIncidentArchiveRepository:
                             record.caller_reported_name,
                             record.caller_reported_location,
                             record.caller_reported_callback,
+                            record.latitude,
+                            record.longitude,
+                            record.geocoded_address,
+                            record.normalized_location,
+                            record.location_status,
+                            record.location_source,
                             record.sop_id,
                             record.language,
                             record.status.value,
@@ -125,6 +140,12 @@ class PsycopgIncidentArchiveRepository:
                     existing["caller_reported_name"],
                     existing["caller_reported_location"],
                     existing["caller_reported_callback"],
+                    existing["latitude"],
+                    existing["longitude"],
+                    existing["geocoded_address"],
+                    existing["normalized_location"],
+                    existing["location_status"],
+                    existing["location_source"],
                     existing["sop_id"],
                     existing["language"],
                     existing["status"],

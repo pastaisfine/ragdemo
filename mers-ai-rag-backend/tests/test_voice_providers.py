@@ -124,6 +124,30 @@ async def test_assemblyai_adapter_sends_selected_malay_language(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_assemblyai_location_stage_removes_emergency_bias(monkeypatch):
+    socket = FakeProviderSocket([])
+
+    async def fake_connect(url, **kwargs):
+        del url, kwargs
+        return socket
+
+    monkeypatch.setattr("voice.providers.assemblyai.websockets.connect", fake_connect)
+    client = AssemblyAIStreamingClient(_config())
+    await client.connect(Language.ENGLISH)
+    await client.update_configuration(
+        expected_input="exact_location",
+        agent_context="What is the exact location of the emergency?",
+    )
+
+    update = json.loads(socket.sent[-1])
+    assert update["type"] == "UpdateConfiguration"
+    assert update["keyterms_prompt"] == []
+    assert "Malaysian place name" in update["prompt"]
+    assert update["min_turn_silence"] == 400
+    assert update["max_turn_silence"] == 1000
+
+
+@pytest.mark.asyncio
 async def test_cartesia_adapter_streams_pcm_and_uses_low_latency_settings(monkeypatch):
     audio = b"\x00\x01\x02\x03"
     socket = FakeProviderSocket(

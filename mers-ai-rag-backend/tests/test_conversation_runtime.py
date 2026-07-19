@@ -409,6 +409,26 @@ async def test_fire_lock_preempts_and_replays_intake_prompt_before_resuming():
 
 
 @pytest.mark.asyncio
+async def test_road_lock_replayed_name_prompt_waits_for_caller_turn():
+    _, retrieval, runtime = await make_runtime()
+    name = await begin_emergency(
+        runtime, "There is a car accident and the driver is unconscious"
+    )
+    await retrieval.resolve(strong("TRA-001-ROAD-TRAFFIC-COLLISION"))
+
+    assert await runtime.playback_drained(name.playback_id)
+    safety = await expect_speak(runtime, "road.casualty_movement")
+    await runtime.playback_drained(safety.playback_id)
+    resumed_name = await expect_speak(runtime, "intake.caller_name")
+
+    await drain_and_expect_listen(runtime, resumed_name)
+    assert await runtime.submit_final_stt("name", "Adam")
+    location = await expect_speak(runtime, "intake.exact_location")
+    assert location.template == "intake.exact_location"
+    await runtime.close()
+
+
+@pytest.mark.asyncio
 async def test_cardiac_waits_for_intake_then_runs_ordered_steps_and_yes_terminal():
     _, retrieval, runtime = await make_runtime()
     name = await begin_emergency(runtime, "My father collapsed and is not breathing")

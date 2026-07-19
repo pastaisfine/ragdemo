@@ -1,5 +1,6 @@
 import asyncio
 import json
+import struct
 from uuid import uuid4
 
 import pytest
@@ -37,13 +38,16 @@ def _speak(playback_id: str, template_id: str) -> Speak:
     )
 
 
-def test_gateway_default_cache_uses_environment_directory(tmp_path, monkeypatch):
+def test_gateway_default_cache_is_memory_only(tmp_path, monkeypatch):
     monkeypatch.setenv("VOICE_AUDIO_CACHE_DIR", str(tmp_path))
 
     gateway = AgentVoiceGateway(FakeRegistry(uuid4(), FakeOrchestrator()))
 
-    assert gateway._audio_cache.disk_enabled is True
-    assert gateway._audio_cache._directory == tmp_path.resolve()
+    assert gateway._audio_cache.disk_enabled is False
+
+
+def _audio_frame(epoch: int, sequence: int, pcm: bytes) -> bytes:
+    return struct.pack("!4sII", b"MERS", epoch, sequence) + pcm
 
 
 class FakeWebSocket:
@@ -102,6 +106,7 @@ class FakeAssemblyAI:
         self.audio_sent = asyncio.Event()
         self.connected = False
         self.closed = False
+        self.configuration_updates = []
 
     async def connect(self, language) -> None:
         self.language = language
@@ -110,6 +115,9 @@ class FakeAssemblyAI:
     async def send_audio(self, audio: bytes) -> None:
         self.audio.append(audio)
         self.audio_sent.set()
+
+    async def update_configuration(self, **values) -> None:
+        self.configuration_updates.append(values)
 
     async def receive_events(self):
         yield STTEvent(type="connected")
@@ -173,8 +181,10 @@ class FakeOrchestrator:
             await self.outbound.put(Listen(listening_epoch=2))
         return True
 
-    async def submit_finalized_stt(self, turn_id: str, text: str) -> bool:
-        self.finals.append((turn_id, text))
+    async def submit_finalized_stt(
+        self, turn_id: str, text: str, *, partial_transcripts=()
+    ) -> bool:
+        self.finals.append((turn_id, text, tuple(partial_transcripts)))
         self.pending = "agent-1"
         await self.outbound.put(_speak("agent-1", "intake.caller_name"))
         return True
@@ -238,7 +248,7 @@ async def test_multi_turn_gateway_is_half_duplex_and_never_leaks_speech_text():
     assert listening["listening_epoch"] == 1
     assert orchestrator.drain_calls == ["stale", "greeting"]
 
-    websocket.put_audio(b"caller-pcm")
+    websocket.put_audio(_audio_frame(1, 0, b"caller-pcm"))
     await asyncio.wait_for(providers["assembly"].audio_sent.wait(), timeout=1)
     providers["assembly"].events.put_nowait(
         STTEvent(type="partial", turn_id="assemblyai-7", text="secret partial")
@@ -264,6 +274,7 @@ async def test_multi_turn_gateway_is_half_duplex_and_never_leaks_speech_text():
     )
     second_listen = await websocket.wait_for_json("voice.listening", count=2)
     assert second_listen["listening_epoch"] == 2
+    websocket.put_audio(_audio_frame(1, 1, b"stale-epoch-pcm"))
     providers["assembly"].events.put_nowait(
         STTEvent(type="final", turn_id="assemblyai-7", text="delayed duplicate")
     )
@@ -272,7 +283,9 @@ async def test_multi_turn_gateway_is_half_duplex_and_never_leaks_speech_text():
     )
     await asyncio.sleep(0)
     assert providers["assembly"].audio == [b"caller-pcm"]
-    assert orchestrator.finals == [("listen-1:assemblyai-7", "secret final")]
+    assert orchestrator.finals == [
+        ("listen-1:assemblyai-7", "secret final", ("secret partial",))
+    ]
     assert providers["assembly"].language is Language.ENGLISH
 
     websocket.put_json({"type": "caller.stop"})

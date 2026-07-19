@@ -1,5 +1,6 @@
 import asyncio
 import json
+import struct
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
@@ -21,6 +22,10 @@ from voice.providers.lifecycle import connect_provider_pair
 
 
 MAX_AUDIO_FRAME_BYTES = 32000
+AUDIO_FRAME_HEADER = struct.Struct("!4sII")
+AUDIO_FRAME_MAGIC = b"MERS"
+OUTBOUND_QUEUE_FRAMES = 64
+TTS_GENERATION_TIMEOUT_SECONDS = 20
 PLAYBACK_DRAIN_TIMEOUT_SECONDS = 15
 PROVIDER_CLOSE_TIMEOUT_SECONDS = 3
 CLEANUP_TIMEOUT_SECONDS = 3
@@ -50,6 +55,7 @@ class _ConnectionState:
     phase: _Phase = _Phase.CONNECTING
     listening_epoch: int | None = None
     pending_playback_id: str | None = None
+    last_audio_sequence: int = -1
 
 
 @dataclass
@@ -62,7 +68,6 @@ class _OutboundFrame:
 @dataclass(frozen=True)
 class _PlaybackAck:
     playback_id: str
-    phase: _Phase
 
 
 class AgentVoiceGateway:
@@ -133,7 +138,9 @@ class AgentVoiceGateway:
 
         assembly = self._assembly_factory(config)
         cartesia = self._cartesia_factory(config)
-        outbound: asyncio.Queue[_OutboundFrame | None] = asyncio.Queue()
+        outbound: asyncio.Queue[_OutboundFrame | None] = asyncio.Queue(
+            maxsize=OUTBOUND_QUEUE_FRAMES
+        )
         playback_acks: asyncio.Queue[_PlaybackAck] = asyncio.Queue()
         state = _ConnectionState()
         state_lock = asyncio.Lock()
@@ -233,6 +240,7 @@ class AgentVoiceGateway:
             commands = asyncio.create_task(
                 self._orchestrator_command_loop(
                     orchestrator,
+                    assembly,
                     cartesia,
                     config,
                     state,
@@ -413,15 +421,36 @@ class AgentVoiceGateway:
             if audio is not None:
                 if not audio:
                     continue
+                async with state_lock:
+                    listening = state.phase is _Phase.LISTENING
+                if not listening:
+                    continue
                 if len(audio) > MAX_AUDIO_FRAME_BYTES:
                     disconnected.set()
                     terminate.set()
                     await websocket.close(code=1009, reason="Audio frame is too large")
                     await orchestrator.caller_end()
                     return
+                if len(audio) <= AUDIO_FRAME_HEADER.size:
+                    continue
+                magic, epoch, sequence = AUDIO_FRAME_HEADER.unpack_from(audio)
+                if magic != AUDIO_FRAME_MAGIC:
+                    disconnected.set()
+                    terminate.set()
+                    await websocket.close(code=1003, reason="Invalid audio frame")
+                    await orchestrator.caller_end()
+                    return
+                pcm = audio[AUDIO_FRAME_HEADER.size :]
                 async with state_lock:
-                    if state.phase is _Phase.LISTENING and state.listening_epoch is not None:
-                        await assembly.send_audio(audio)
+                    accepted = (
+                        state.phase is _Phase.LISTENING
+                        and state.listening_epoch == epoch
+                        and sequence > state.last_audio_sequence
+                    )
+                    if accepted:
+                        state.last_audio_sequence = sequence
+                if accepted:
+                    await assembly.send_audio(pcm)
                 continue
 
             text = message.get("text")
@@ -443,9 +472,7 @@ class AgentVoiceGateway:
             elif message_type == "playback.drained":
                 playback_id = payload.get("playback_id")
                 if isinstance(playback_id, str) and playback_id:
-                    async with state_lock:
-                        delivered_phase = state.phase
-                    await playback_acks.put(_PlaybackAck(playback_id, delivered_phase))
+                    await playback_acks.put(_PlaybackAck(playback_id))
             elif message_type == "caller.stop":
                 terminate.set()
                 await orchestrator.caller_end()
@@ -461,16 +488,30 @@ class AgentVoiceGateway:
         send_json: Callable[..., Any],
         consumed_provider_turns: set[str],
     ) -> None:
+        partial_hypotheses: list[str] = []
         async for event in assembly.receive_events():
             if event.type == "connected":
                 await send_json({"type": "stt.connected"})
                 continue
             if event.type == "terminated":
                 return
-            if event.type != "final" or not event.text:
+            if not event.text:
+                continue
+            if event.type == "partial":
+                async with state_lock:
+                    accepting_partial = state.phase is _Phase.LISTENING
+                if accepting_partial and (
+                    not partial_hypotheses or partial_hypotheses[-1] != event.text
+                ):
+                    partial_hypotheses.append(event.text)
+                    del partial_hypotheses[:-3]
+                continue
+            if event.type != "final":
                 continue
 
             provider_turn = event.turn_id or "assemblyai-unknown"
+            turn_partials = tuple(partial_hypotheses)
+            partial_hypotheses.clear()
             async with state_lock:
                 if provider_turn in consumed_provider_turns:
                     continue
@@ -485,13 +526,25 @@ class AgentVoiceGateway:
             await send_json(
                 {"type": "voice.processing", "listening_epoch": epoch}
             )
+            started = asyncio.get_running_loop().time()
             await orchestrator.submit_finalized_stt(
-                f"listen-{epoch}:{provider_turn}", event.text
+                f"listen-{epoch}:{provider_turn}",
+                event.text,
+                partial_transcripts=turn_partials,
+            )
+            log_event(
+                "voice_stt_processed",
+                listening_epoch=epoch,
+                orchestrator_ms=round(
+                    (asyncio.get_running_loop().time() - started) * 1000, 2
+                ),
+                partial_count=len(turn_partials),
             )
 
     async def _orchestrator_command_loop(
         self,
         orchestrator: Any,
+        assembly: Any,
         cartesia: Any,
         config: VoiceProviderConfig,
         state: _ConnectionState,
@@ -514,21 +567,25 @@ class AgentVoiceGateway:
                     {"type": "tts.started", "playback_id": command.playback_id}
                 )
                 if not await self._run_until_terminated(
-                    self._stream_speech(
-                        command,
-                        cartesia,
-                        config,
-                        send_audio,
-                        providers_ready=providers_ready,
+                    asyncio.wait_for(
+                        self._stream_speech(
+                            command,
+                            cartesia,
+                            config,
+                            send_audio,
+                            providers_ready=providers_ready,
+                        ),
+                        timeout=TTS_GENERATION_TIMEOUT_SECONDS,
                     ),
                     terminate,
                 ):
                     continue
-                await send_json(
-                    {"type": "tts.ended", "playback_id": command.playback_id}
-                )
                 async with state_lock:
                     state.phase = _Phase.WAITING_FOR_DRAIN
+                await send_json(
+                    {"type": "tts.ended", "playback_id": command.playback_id},
+                    wait=True,
+                )
                 if not await self._wait_for_drain(
                     orchestrator, playback_acks, terminate
                 ):
@@ -539,9 +596,16 @@ class AgentVoiceGateway:
 
             if isinstance(command, Listen):
                 await providers_ready.wait()
+                update_configuration = getattr(assembly, "update_configuration", None)
+                if update_configuration is not None:
+                    await update_configuration(
+                        expected_input=command.expected_input,
+                        agent_context=command.agent_context,
+                    )
                 async with state_lock:
                     state.listening_epoch = command.listening_epoch
                     state.pending_playback_id = None
+                    state.last_audio_sequence = -1
                     state.phase = _Phase.LISTENING
                 await send_json(
                     {
@@ -587,6 +651,7 @@ class AgentVoiceGateway:
         if providers_ready is not None:
             await providers_ready.wait()
         chunks: list[bytes] = []
+        first_audio_ms: float | None = None
         async for chunk in cartesia.synthesize(
             command.text,
             command.playback_id,
@@ -594,8 +659,17 @@ class AgentVoiceGateway:
         ):
             if not chunk.audio:
                 continue
+            if chunk.first_audio_ms is not None:
+                first_audio_ms = chunk.first_audio_ms
             chunks.append(chunk.audio)
             await send_audio(chunk.audio)
+        log_event(
+            "voice_tts_generated",
+            playback_id=command.playback_id,
+            first_audio_ms=first_audio_ms,
+            chunk_count=len(chunks),
+            audio_bytes=sum(len(chunk) for chunk in chunks),
+        )
         if cache_key is not None:
             self._audio_cache.put(cache_key, tuple(chunks))
 
@@ -625,8 +699,6 @@ class AgentVoiceGateway:
             if terminate_task in done and terminate_task.result():
                 return False
             ack = ack_task.result()
-            if ack.phase is not _Phase.WAITING_FOR_DRAIN:
-                continue
             if await orchestrator.playback_drained(ack.playback_id):
                 return True
         return False

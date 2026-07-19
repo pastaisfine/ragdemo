@@ -179,6 +179,39 @@ class DispatcherIncident(IncidentSummary):
     caller_reported_name: str | None
     caller_reported_location: str | None
     caller_reported_callback: str | None
+    latitude: float | None = None
+    longitude: float | None = None
+    geocoded_address: str | None = None
+    normalized_location: str | None = None
+    location_status: str = "unavailable"
+    location_source: str | None = None
+
+
+class DispatcherLocationCandidate(BaseModel):
+    mapbox_id: str
+    name: str
+    full_address: str
+    feature_type: str
+    latitude: float
+    longitude: float
+    score: float
+
+
+class DispatcherLocationSearchResponse(BaseModel):
+    query: str
+    candidates: list[DispatcherLocationCandidate]
+
+
+class DispatcherLocationSelectRequest(BaseModel):
+    query: str = Field(min_length=2, max_length=256)
+    mapbox_id: str = Field(min_length=1, max_length=512)
+    idempotency_key: str = Field(min_length=1, max_length=128)
+
+
+class DispatcherLocationSelectResponse(BaseModel):
+    incident_id: UUID
+    confirmed: Literal[True] = True
+    candidate: DispatcherLocationCandidate
 
 
 class DispatcherIncidentDetail(BaseModel):

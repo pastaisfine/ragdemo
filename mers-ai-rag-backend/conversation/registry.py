@@ -1,4 +1,5 @@
 import asyncio
+import os
 from datetime import datetime
 from typing import Callable
 from uuid import UUID
@@ -11,6 +12,7 @@ from conversation.models import Language
 from conversation.orchestrator import ConversationOrchestrator
 from conversation.retrieval import RetrievalService
 from conversation.wording import WordingService
+from location.agent import GeminiLocationCorrector, LocationAgent
 from persistence.repository import IncidentRepository
 
 
@@ -39,6 +41,7 @@ class ConversationRegistry:
         retrieval_timeout_seconds: float = 10.0,
         connection_deadline_seconds: float = 30.0,
         orchestrator_factory: OrchestratorFactory = ConversationOrchestrator,
+        location_agent: LocationAgent | None = None,
     ) -> None:
         if not 1 <= max_active <= 5:
             raise ValueError("max_active must be between 1 and 5")
@@ -54,6 +57,12 @@ class ConversationRegistry:
         self._retrieval_timeout = retrieval_timeout_seconds
         self._connection_deadline = connection_deadline_seconds
         self._factory = orchestrator_factory
+        if location_agent is None and os.getenv("MAPBOX_API_KEY"):
+            corrector = (
+                GeminiLocationCorrector() if GeminiLocationCorrector.available() else None
+            )
+            location_agent = LocationAgent(corrector=corrector)
+        self._location_agent = location_agent
         self._orchestrators: dict[UUID, ConversationOrchestrator] = {}
         self._connection_deadlines: dict[UUID, asyncio.Task[None]] = {}
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
@@ -62,6 +71,10 @@ class ConversationRegistry:
     @property
     def max_active(self) -> int:
         return self._max_active
+
+    @property
+    def location_agent(self) -> LocationAgent | None:
+        return self._location_agent
 
     async def create(
         self,
@@ -183,6 +196,7 @@ class ConversationRegistry:
             wording_service=self._wording_service,
             language=language,
             retrieval_timeout_seconds=self._retrieval_timeout,
+            location_agent=self._location_agent,
             on_terminal=self._release,
         )
 

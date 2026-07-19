@@ -70,6 +70,27 @@ export interface DispatcherIncident extends IncidentSummary {
   caller_reported_name: string | null;
   caller_reported_location: string | null;
   caller_reported_callback: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  geocoded_address: string | null;
+  normalized_location: string | null;
+  location_status: string;
+  location_source: string | null;
+}
+
+export interface DispatcherLocationCandidate {
+  mapbox_id: string;
+  name: string;
+  full_address: string;
+  feature_type: string;
+  latitude: number;
+  longitude: number;
+  score: number;
+}
+
+export interface DispatcherLocationSearchResponse {
+  query: string;
+  candidates: DispatcherLocationCandidate[];
 }
 
 export interface ArchiveIncidentResponse {
@@ -124,3 +145,15 @@ export interface DispatchEvent {
   timestamp: string;
   data: Record<string, unknown>;
 }
+
+export type LocationEventData = {
+  latitude?: number;
+  longitude?: number;
+  full_address?: string;
+  corrected_text?: string;
+  raw_location?: string;
+  reason?: string;
+  status?: string;
+  source?: string;
+  duration_ms?: number;
+};

@@ -131,7 +131,10 @@ def test_new_integration_templates_are_bilingual_and_pass_the_guard():
 
 def test_every_critical_template_renders_through_the_guard():
     for template in CRITICAL_TEMPLATES.values():
-        rendered = template.render(agencies="simulated responders")
+        rendered = template.render(
+            agencies="simulated responders",
+            address="Atria Shopping Gallery, Damansara Jaya",
+        )
         assert validate_speech(rendered) == rendered
 
 

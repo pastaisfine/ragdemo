@@ -16,6 +16,8 @@ const OUTPUT_SAMPLE_RATE = 24000;
 const CAPTURE_CHUNK_SAMPLES = 1600;
 const CONSENT_VERSION = "training-v1";
 const SETUP_REQUEST_TIMEOUT_MS = 10000;
+const MAX_BUFFERED_AUDIO_BYTES = 32000;
+const AUDIO_FRAME_HEADER_BYTES = 12;
 
 export type VoicePhase =
   | "checking"
@@ -36,37 +38,48 @@ interface AudioResources {
   playbackContext: AudioContext;
   source: MediaStreamAudioSourceNode;
   captureNode: AudioWorkletNode;
+  playbackNode: AudioWorkletNode;
   silentGain: GainNode;
 }
 
 interface ActivePlayback {
   id: string;
-  generation: number;
-  pending: number;
   ended: boolean;
   drained: boolean;
-  sources: Set<AudioBufferSourceNode>;
 }
 
 class StaleVoiceSetup extends Error {}
 
 let sharedPlaybackContext: AudioContext | null = null;
-let workletModulePromise: Promise<void> | null = null;
+const captureWorkletPromises = new WeakMap<AudioContext, Promise<void>>();
+const playbackWorkletPromises = new WeakMap<AudioContext, Promise<void>>();
 
 async function getSharedPlaybackContext(sampleRate: number): Promise<AudioContext> {
   if (!sharedPlaybackContext) {
     sharedPlaybackContext = new AudioContext({ sampleRate });
-  } else if (sharedPlaybackContext.state === "suspended") {
+  }
+  if (sharedPlaybackContext.state === "suspended") {
     await sharedPlaybackContext.resume();
   }
   return sharedPlaybackContext;
 }
 
 async function loadVoiceCaptureWorklet(context: AudioContext): Promise<void> {
-  if (!workletModulePromise) {
-    workletModulePromise = context.audioWorklet.addModule("/voice-capture-worklet.js");
+  let promise = captureWorkletPromises.get(context);
+  if (!promise) {
+    promise = context.audioWorklet.addModule("/voice-capture-worklet.js");
+    captureWorkletPromises.set(context, promise);
   }
-  return workletModulePromise;
+  return promise;
+}
+
+async function loadVoicePlaybackWorklet(context: AudioContext): Promise<void> {
+  let promise = playbackWorkletPromises.get(context);
+  if (!promise) {
+    promise = context.audioWorklet.addModule("/voice-playback-worklet.js");
+    playbackWorkletPromises.set(context, promise);
+  }
+  return promise;
 }
 
 async function readError(response: Response, fallback: string): Promise<string> {
@@ -84,6 +97,7 @@ export function useVoiceSession() {
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
   const [maxCallSeconds, setMaxCallSeconds] = useState(600);
+  const [networkWarning, setNetworkWarning] = useState<string | null>(null);
 
   const mountedRef = useRef(true);
   const phaseRef = useRef<VoicePhase>("checking");
@@ -93,13 +107,11 @@ export function useVoiceSession() {
   const audioRef = useRef<AudioResources | null>(null);
   const captureEnabledRef = useRef(false);
   const captureEpochRef = useRef(0);
+  const audioSequenceRef = useRef(0);
   const manualEndRef = useRef(false);
   const setupGenerationRef = useRef(0);
   const setupAbortRef = useRef<AbortController | null>(null);
   const setupPromiseRef = useRef<Promise<void> | null>(null);
-  const playbackSampleRateRef = useRef(OUTPUT_SAMPLE_RATE);
-  const nextPlaybackAtRef = useRef(0);
-  const playbackGenerationRef = useRef(0);
   const activePlaybackRef = useRef<ActivePlayback | null>(null);
 
   function updatePhase(nextPhase: VoicePhase) {
@@ -115,18 +127,8 @@ export function useVoiceSession() {
   function cancelPlayback() {
     const playback = activePlaybackRef.current;
     activePlaybackRef.current = null;
-    nextPlaybackAtRef.current = 0;
+    audioRef.current?.playbackNode.port.postMessage({ type: "cancel" });
     if (!playback) return;
-    playback.sources.forEach((source) => {
-      source.onended = null;
-      try {
-        source.stop();
-      } catch {
-        // The source may already have ended.
-      }
-      source.disconnect();
-    });
-    playback.sources.clear();
   }
 
   function closeAudio(audio: AudioResources) {
@@ -134,6 +136,8 @@ export function useVoiceSession() {
     audio.stream.getTracks().forEach((track) => track.stop());
     audio.source.disconnect();
     audio.captureNode.disconnect();
+    audio.playbackNode.port.onmessage = null;
+    audio.playbackNode.disconnect();
     audio.silentGain.disconnect();
     void audio.captureContext.close();
   }
@@ -141,6 +145,7 @@ export function useVoiceSession() {
   function setCaptureEnabled(enabled: boolean, epoch = captureEpochRef.current + 1) {
     captureEnabledRef.current = enabled;
     captureEpochRef.current = epoch;
+    audioSequenceRef.current = 0;
     audioRef.current?.captureNode.port.postMessage({
       type: enabled ? "enable" : "disable",
       epoch,
@@ -180,8 +185,7 @@ export function useVoiceSession() {
     if (
       activePlaybackRef.current !== playback ||
       playback.drained ||
-      !playback.ended ||
-      playback.pending !== 0
+      !playback.ended
     ) {
       return;
     }
@@ -198,59 +202,22 @@ export function useVoiceSession() {
     cancelPlayback();
     const playback: ActivePlayback = {
       id: playbackId,
-      generation: ++playbackGenerationRef.current,
-      pending: 0,
       ended: false,
       drained: false,
-      sources: new Set(),
     };
     activePlaybackRef.current = playback;
-    nextPlaybackAtRef.current = audioRef.current?.playbackContext.currentTime ?? 0;
+    audioRef.current?.playbackNode.port.postMessage({
+      type: "start",
+      playbackId,
+    });
     updatePhase("speaking");
   }
 
   function schedulePlayback(data: ArrayBuffer) {
-    const audio = audioRef.current;
     const playback = activePlaybackRef.current;
-    if (!audio || !playback || playback.ended || data.byteLength < 2) return;
-
-    const view = new DataView(data);
-    const floats = new Float32Array(Math.floor(data.byteLength / 2));
-    for (let index = 0; index < floats.length; index += 1) {
-      floats[index] = view.getInt16(index * 2, true) / 0x8000;
-    }
-
-    const buffer = audio.playbackContext.createBuffer(
-      1,
-      floats.length,
-      playbackSampleRateRef.current
-    );
-    buffer.getChannelData(0).set(floats);
-    const source = audio.playbackContext.createBufferSource();
-    source.buffer = buffer;
-    source.connect(audio.playbackContext.destination);
-
-    const startAt = Math.max(
-      nextPlaybackAtRef.current,
-      audio.playbackContext.currentTime + 0.02
-    );
-    nextPlaybackAtRef.current = startAt + buffer.duration;
-    playback.pending += 1;
-    playback.sources.add(source);
-    const generation = playback.generation;
-    source.onended = () => {
-      source.disconnect();
-      playback.sources.delete(source);
-      if (
-        activePlaybackRef.current !== playback ||
-        playback.generation !== generation
-      ) {
-        return;
-      }
-      playback.pending = Math.max(0, playback.pending - 1);
-      sendPlaybackDrained(playback);
-    };
-    source.start(startAt);
+    const playbackNode = audioRef.current?.playbackNode;
+    if (!playbackNode || !playback || playback.ended || data.byteLength < 2) return;
+    playbackNode.port.postMessage({ type: "audio", buffer: data }, [data]);
   }
 
   function handleServerMessage(message: VoiceServerMessage) {
@@ -260,7 +227,6 @@ export function useVoiceSession() {
         updatePhase("connecting");
         break;
       case "voice.connected":
-        playbackSampleRateRef.current = message.output_sample_rate;
         setMaxCallSeconds(message.max_call_seconds);
         audioRef.current?.captureNode.port.postMessage({
           type: "configure",
@@ -274,7 +240,10 @@ export function useVoiceSession() {
         const playback = activePlaybackRef.current;
         if (!playback || playback.id !== message.playback_id) break;
         playback.ended = true;
-        sendPlaybackDrained(playback);
+        audioRef.current?.playbackNode.port.postMessage({
+          type: "end",
+          playbackId: playback.id,
+        });
         break;
       }
       case "voice.processing":
@@ -350,7 +319,10 @@ export function useVoiceSession() {
       assertSetupCurrent(generation);
       const playbackContext = await getSharedPlaybackContext(OUTPUT_SAMPLE_RATE);
       assertSetupCurrent(generation);
-      await loadVoiceCaptureWorklet(captureContext);
+      await Promise.all([
+        loadVoiceCaptureWorklet(captureContext),
+        loadVoicePlaybackWorklet(playbackContext),
+      ]);
       assertSetupCurrent(generation);
       const source = captureContext.createMediaStreamSource(stream);
       const captureNode = new AudioWorkletNode(captureContext, "voice-capture", {
@@ -362,12 +334,26 @@ export function useVoiceSession() {
           chunkSamples: CAPTURE_CHUNK_SAMPLES,
         },
       });
+      const playbackNode = new AudioWorkletNode(playbackContext, "voice-playback", {
+        numberOfInputs: 0,
+        numberOfOutputs: 1,
+        outputChannelCount: [1],
+      });
+      playbackNode.connect(playbackContext.destination);
       const silentGain = captureContext.createGain();
       silentGain.gain.value = 0;
       source.connect(captureNode);
       captureNode.connect(silentGain);
       silentGain.connect(captureContext.destination);
-      const audio = { stream, captureContext, playbackContext, source, captureNode, silentGain };
+      const audio = {
+        stream,
+        captureContext,
+        playbackContext,
+        source,
+        captureNode,
+        playbackNode,
+        silentGain,
+      };
       assertSetupCurrent(generation);
       return audio;
     } catch (cause) {
@@ -386,6 +372,14 @@ export function useVoiceSession() {
         throw new StaleVoiceSetup();
       }
       audioRef.current = audio;
+      audio.playbackNode.port.onmessage = (
+        event: MessageEvent<{ type: string; playbackId?: string }>
+      ) => {
+        if (event.data?.type !== "drained") return;
+        const playback = activePlaybackRef.current;
+        if (!playback || playback.id !== event.data.playbackId) return;
+        sendPlaybackDrained(playback);
+      };
       audio.captureNode.port.postMessage({ type: "reset", epoch: captureEpochRef.current });
       updatePhase("connecting");
 
@@ -456,7 +450,30 @@ export function useVoiceSession() {
           captureEnabledRef.current &&
           socket.readyState === WebSocket.OPEN
         ) {
-          socket.send(event.data.buffer);
+          if (socket.bufferedAmount > MAX_BUFFERED_AUDIO_BYTES) {
+            if (mountedRef.current) {
+              setNetworkWarning(
+                "Network is congested. Some delayed microphone audio was dropped; please repeat if asked."
+              );
+            }
+            return;
+          }
+          setNetworkWarning(null);
+          const sequence = audioSequenceRef.current++;
+          const frame = new ArrayBuffer(
+            AUDIO_FRAME_HEADER_BYTES + event.data.buffer.byteLength
+          );
+          const header = new DataView(frame, 0, AUDIO_FRAME_HEADER_BYTES);
+          header.setUint8(0, 0x4d);
+          header.setUint8(1, 0x45);
+          header.setUint8(2, 0x52);
+          header.setUint8(3, 0x53);
+          header.setUint32(4, event.data.epoch, false);
+          header.setUint32(8, sequence, false);
+          new Uint8Array(frame, AUDIO_FRAME_HEADER_BYTES).set(
+            new Uint8Array(event.data.buffer)
+          );
+          socket.send(frame);
         }
       };
 
@@ -649,6 +666,7 @@ export function useVoiceSession() {
   return {
     phase,
     error,
+    networkWarning,
     elapsedSeconds,
     maxCallSeconds,
     startSession,

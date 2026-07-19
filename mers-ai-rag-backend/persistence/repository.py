@@ -153,6 +153,19 @@ class IncidentRepository(Protocol):
         data: Mapping[str, Any] | None = None,
     ) -> IncidentEvent: ...
 
+    async def patch_location(
+        self,
+        incident_id: UUID,
+        *,
+        expected_version: int,
+        latitude: float | None | UnsetType = UNSET,
+        longitude: float | None | UnsetType = UNSET,
+        geocoded_address: str | None | UnsetType = UNSET,
+        normalized_location: str | None | UnsetType = UNSET,
+        location_status: str | UnsetType = UNSET,
+        location_source: str | None | UnsetType = UNSET,
+    ) -> Incident: ...
+
     async def list_events(
         self, incident_id: UUID, *, after_id: int = 0, limit: int = 100
     ) -> Sequence[IncidentEvent]: ...

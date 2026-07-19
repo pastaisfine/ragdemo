@@ -80,6 +80,7 @@ export function VoiceConsole() {
   const {
     phase,
     error,
+    networkWarning,
     elapsedSeconds,
     maxCallSeconds,
     startSession,
@@ -214,6 +215,15 @@ export function VoiceConsole() {
                   >
                     {error ?? copy.detail}
                   </p>
+                  {networkWarning && !error && (
+                    <p
+                      role="status"
+                      aria-live="polite"
+                      className="mt-3 max-w-sm border border-amber-500 bg-amber-50 px-3 py-2 font-mono text-[10px] uppercase text-amber-800"
+                    >
+                      {networkWarning}
+                    </p>
+                  )}
 
                   <div className="mt-9 flex w-full max-w-sm flex-col gap-3 sm:flex-row">
                     {canStart && (

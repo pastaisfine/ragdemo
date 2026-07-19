@@ -13,6 +13,7 @@ class VoiceProviderConfig:
     assemblyai_api_key: str | None
     cartesia_api_key: str | None
     cartesia_voice_id: str | None
+    mapbox_api_key: str | None = None
     assemblyai_model: str = "universal-3-5-pro"
     cartesia_model: str = "sonic-3.5"
     cartesia_api_version: str = "2026-03-01"
@@ -27,6 +28,7 @@ class VoiceProviderConfig:
             assemblyai_api_key=os.getenv("ASSEMBLYAI_API_KEY"),
             cartesia_api_key=os.getenv("CARTESIA_API_KEY"),
             cartesia_voice_id=os.getenv("CARTESIA_VOICE_ID"),
+            mapbox_api_key=os.getenv("MAPBOX_API_KEY"),
             assemblyai_model=os.getenv(
                 "ASSEMBLYAI_SPEECH_MODEL", "universal-3-5-pro"
             ),

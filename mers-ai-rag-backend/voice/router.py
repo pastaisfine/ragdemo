@@ -19,6 +19,7 @@ from conversation import (
     HybridRetrievalService,
     Language,
 )
+from location.agent import LocationCandidate, LocationResolutionError
 from observability import log_event
 from persistence import (
     ArchiveConflictError,
@@ -41,6 +42,10 @@ from voice.models import (
     AudioTicketResponse,
     CallerSessionStatus,
     DispatcherIncidentDetail,
+    DispatcherLocationCandidate,
+    DispatcherLocationSearchResponse,
+    DispatcherLocationSelectRequest,
+    DispatcherLocationSelectResponse,
     IncidentSummary,
     PublicCreateSessionRequest,
     PublicCreateSessionResponse,
@@ -325,11 +330,129 @@ async def read_dispatch_incident(
             "caller_reported_name": incident.caller_reported_name,
             "caller_reported_location": incident.caller_reported_location,
             "caller_reported_callback": incident.caller_reported_callback,
+            "latitude": incident.latitude,
+            "longitude": incident.longitude,
+            "geocoded_address": incident.geocoded_address,
+            "normalized_location": incident.normalized_location,
+            "location_status": incident.location_status,
+            "location_source": incident.location_source,
         },
         "final_turns": turns,
         "actions": actions,
         "retrieval_attempts": retrievals,
     }
+
+
+def _dispatcher_location_candidate(
+    candidate: LocationCandidate,
+) -> DispatcherLocationCandidate:
+    return DispatcherLocationCandidate(
+        mapbox_id=candidate.mapbox_id,
+        name=candidate.name,
+        full_address=candidate.full_address,
+        feature_type=candidate.feature_type,
+        latitude=candidate.latitude,
+        longitude=candidate.longitude,
+        score=candidate.score,
+    )
+
+
+@router.get(
+    "/dispatch/incidents/{incident_id}/locations/search",
+    response_model=DispatcherLocationSearchResponse,
+)
+async def search_dispatch_location(
+    incident_id: UUID,
+    q: str = Query(..., min_length=2, max_length=256),
+    _: DispatcherPrincipal = Depends(require_dispatcher),
+    conversation_registry: ConversationRegistry = Depends(get_registry),
+    repo: IncidentRepository = Depends(get_repository),
+):
+    try:
+        incident = await repo.get_incident(incident_id)
+    except NotFoundError as exc:
+        raise HTTPException(status_code=404, detail="Incident not found.") from exc
+    if incident.status is not IncidentStatus.ACTIVE:
+        raise HTTPException(status_code=409, detail="Incident is no longer active.")
+    location_agent = conversation_registry.location_agent
+    if location_agent is None:
+        raise HTTPException(status_code=503, detail="Location search is unavailable.")
+    try:
+        candidates = await location_agent.search_candidates(q)
+    except LocationResolutionError as exc:
+        raise HTTPException(status_code=503, detail="Location search is unavailable.") from exc
+    return DispatcherLocationSearchResponse(
+        query=q,
+        candidates=[_dispatcher_location_candidate(item) for item in candidates],
+    )
+
+
+@router.post(
+    "/dispatch/incidents/{incident_id}/locations/select",
+    response_model=DispatcherLocationSelectResponse,
+)
+async def select_dispatch_location(
+    incident_id: UUID,
+    payload: DispatcherLocationSelectRequest,
+    principal: DispatcherPrincipal = Depends(require_dispatcher),
+    conversation_registry: ConversationRegistry = Depends(get_registry),
+    repo: IncidentRepository = Depends(get_repository),
+):
+    try:
+        incident = await repo.get_incident(incident_id)
+        orchestrator = await conversation_registry.get(incident_id)
+    except (NotFoundError, ConversationNotFoundError) as exc:
+        raise HTTPException(status_code=404, detail="Active incident not found.") from exc
+    if incident.status is not IncidentStatus.ACTIVE:
+        raise HTTPException(status_code=409, detail="Incident is no longer active.")
+    location_agent = conversation_registry.location_agent
+    if location_agent is None:
+        raise HTTPException(status_code=503, detail="Location search is unavailable.")
+    action_key = f"dispatcher:location:{payload.idempotency_key}"
+    await repo.reserve_action(
+        incident_id,
+        idempotency_key=action_key,
+        action_type="confirm_location",
+        details={
+            "query": payload.query,
+            "mapbox_id": payload.mapbox_id,
+            "dispatcher_subject": principal.subject,
+        },
+    )
+    try:
+        candidates = await location_agent.search_candidates(payload.query)
+        candidate = next(
+            (item for item in candidates if item.mapbox_id == payload.mapbox_id), None
+        )
+        if candidate is None:
+            raise HTTPException(status_code=409, detail="Location candidate is no longer valid.")
+        await orchestrator.dispatcher_confirm_location(candidate, payload.query)
+        await repo.complete_action(
+            incident_id,
+            idempotency_key=action_key,
+            result={
+                "mapbox_id": candidate.mapbox_id,
+                "full_address": candidate.full_address,
+            },
+        )
+    except HTTPException:
+        await repo.fail_action(
+            incident_id,
+            idempotency_key=action_key,
+            result={"reason": "candidate_invalid"},
+        )
+        raise
+    except LocationResolutionError as exc:
+        await repo.fail_action(
+            incident_id,
+            idempotency_key=action_key,
+            result={"reason": "provider_unavailable"},
+        )
+        raise HTTPException(status_code=503, detail="Location search is unavailable.") from exc
+    return DispatcherLocationSelectResponse(
+        incident_id=incident_id,
+        candidate=_dispatcher_location_candidate(candidate),
+    )
 
 
 @router.post(
@@ -426,6 +549,12 @@ async def archive_dispatch_incident(
         caller_reported_name=incident.caller_reported_name,
         caller_reported_location=incident.caller_reported_location,
         caller_reported_callback=incident.caller_reported_callback,
+        latitude=incident.latitude,
+        longitude=incident.longitude,
+        geocoded_address=incident.geocoded_address,
+        normalized_location=incident.normalized_location,
+        location_status=incident.location_status,
+        location_source=incident.location_source,
         sop_id=incident.sop_id,
         language=incident.language,
         status=incident.status,

@@ -4,6 +4,7 @@ import asyncio
 import hashlib
 import hmac
 import secrets
+from bisect import bisect_right
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Callable, Mapping, Sequence
@@ -60,6 +61,7 @@ class InMemoryIncidentRepository:
         self._retrievals: dict[tuple[UUID, int], RetrievalAttempt] = {}
         self._actions: dict[tuple[UUID, str], Action] = {}
         self._events: list[IncidentEvent] = []
+        self._event_ids: list[int] = []
         self._credentials: dict[UUID, tuple[CredentialGrant, bytes]] = {}
         self._next_event_id = 1
 
@@ -92,6 +94,7 @@ class InMemoryIncidentRepository:
         )
         self._next_event_id += 1
         self._events.append(event)
+        self._event_ids.append(event.id)
         return event
 
     @staticmethod
@@ -479,6 +482,49 @@ class InMemoryIncidentRepository:
             self._incident(incident_id)
             return self._record_event(incident_id, event_type, data)
 
+    async def patch_location(
+        self,
+        incident_id: UUID,
+        *,
+        expected_version: int,
+        latitude: float | None | UnsetType = UNSET,
+        longitude: float | None | UnsetType = UNSET,
+        geocoded_address: str | None | UnsetType = UNSET,
+        normalized_location: str | None | UnsetType = UNSET,
+        location_status: str | UnsetType = UNSET,
+        location_source: str | None | UnsetType = UNSET,
+    ) -> Incident:
+        changes = {
+            "latitude": latitude,
+            "longitude": longitude,
+            "geocoded_address": geocoded_address,
+            "normalized_location": normalized_location,
+            "location_status": location_status,
+            "location_source": location_source,
+        }
+        supplied = {key: value for key, value in changes.items() if value is not UNSET}
+        async with self._lock:
+            incident = self._incident(incident_id)
+            require_status_active(incident)
+            self._check_version(incident, expected_version)
+            if not supplied:
+                return incident
+            now = self._now()
+            updated = replace(
+                incident,
+                **supplied,
+                version=incident.version + 1,
+                updated_at=now,
+            )
+            self._incidents[incident_id] = updated
+            self._record_event(
+                incident_id,
+                "incident.location.updated",
+                {"fields": list(supplied), "status": updated.location_status},
+                now=now,
+            )
+            return updated
+
     async def list_events(
         self, incident_id: UUID, *, after_id: int = 0, limit: int = 100
     ) -> Sequence[IncidentEvent]:
@@ -500,7 +546,8 @@ class InMemoryIncidentRepository:
         if after_id < 0:
             raise ValueError("after_id must not be negative")
         async with self._lock:
-            return tuple(event for event in self._events if event.id > after_id)[:limit]
+            start = bisect_right(self._event_ids, after_id)
+            return tuple(self._events[start : start + limit])
 
     async def _terminate(
         self,
@@ -608,6 +655,7 @@ class InMemoryIncidentRepository:
                 key: value for key, value in self._actions.items() if key[0] not in expired
             }
             self._events = [event for event in self._events if event.incident_id not in expired]
+            self._event_ids = [event.id for event in self._events]
             self._credentials = {
                 key: value
                 for key, value in self._credentials.items()
